@@ -4,9 +4,9 @@ import path from 'path';
 import { v4 as uuidv4 } from 'uuid';
 import fs from 'fs/promises';
 import { config } from '../config/config.js';
-import { validateFile } from '../utils/fileValidator.js';
 import { processGLBWithTextures, copyTexturesAlongside } from '../services/glbProcessor.js';
-import { createJob, processConversionJob } from '../workers/conversionWorker.js';
+import { processConversionJob } from '../workers/conversionWorker.js';
+import { jobManager } from '../jobs/jobManager.js';
 import { logger } from '../utils/logger.js';
 
 const router = express.Router();
@@ -16,7 +16,6 @@ const storage = multer.diskStorage({
     cb(null, config.uploadDir);
   },
   filename: (req, file, cb) => {
-    // Preserve folder structure in filename
     const originalPath = file.originalname.replace(/\\/g, '/');
     const safeName = originalPath.replace(/[^a-zA-Z0-9._/-]/g, '_');
     const uniqueName = `${Date.now()}-${uuidv4()}-${safeName}`;
@@ -30,6 +29,9 @@ const upload = multer({
 });
 
 router.post('/upload', upload.array('files', 100), async (req, res) => {
+  const uploadedFiles = [];
+  let jobTempDir = null;
+  
   try {
     const files = req.files;
     
@@ -40,9 +42,12 @@ router.post('/upload', upload.array('files', 100), async (req, res) => {
       });
     }
 
+    // Track uploaded files for cleanup
+    uploadedFiles.push(...files.map(f => f.path));
+
     logger.info(`Received ${files.length} files`);
 
-    // Organize files by type and folder structure
+    // Organize files
     const modelFiles = [];
     const textureFiles = [];
     
@@ -50,25 +55,21 @@ router.post('/upload', upload.array('files', 100), async (req, res) => {
       const ext = path.extname(file.originalname).toLowerCase();
       const originalPath = file.originalname.replace(/\\/g, '/');
       
-      // Check if it's a model file
       if (['.glb', '.gltf', '.fbx', '.obj', '.dae', '.stl'].includes(ext)) {
         modelFiles.push({ ...file, originalPath });
-      }
-      // Check if it's a texture
-      else if (['.png', '.jpg', '.jpeg', '.webp', '.bmp'].includes(ext)) {
+      } else if (['.png', '.jpg', '.jpeg', '.webp', '.bmp'].includes(ext)) {
         textureFiles.push({ ...file, originalPath });
       }
     }
 
     if (modelFiles.length === 0) {
-      await Promise.all(files.map(f => fs.unlink(f.path).catch(() => {})));
+      await cleanupFiles(uploadedFiles);
       return res.status(400).json({
         success: false,
         error: 'No model file found in upload'
       });
     }
 
-    // Use the first model file found
     const modelFile = modelFiles[0];
     logger.info(`Processing model: ${modelFile.originalname}`);
     logger.info(`Found ${textureFiles.length} texture files`);
@@ -77,43 +78,43 @@ router.post('/upload', upload.array('files', 100), async (req, res) => {
     const outputFilename = `${jobId}.glb`;
     const outputPath = path.join(config.assetsDir, outputFilename);
     
-    // Create temporary directory for this job
-    const jobTempDir = path.join(config.uploadDir, jobId);
+    // Create temp directory
+    jobTempDir = path.join(config.uploadDir, jobId);
     await fs.mkdir(jobTempDir, { recursive: true });
     
-    // Create textures directory
     const texturesDir = path.join(jobTempDir, 'textures');
     await fs.mkdir(texturesDir, { recursive: true });
 
-    // Copy texture files to textures directory
+    // Stage texture files
     if (textureFiles.length > 0) {
       await Promise.all(
         textureFiles.map(async (file) => {
           const textureName = path.basename(file.originalname);
           const destPath = path.join(texturesDir, textureName);
           await fs.copyFile(file.path, destPath);
-          await fs.unlink(file.path).catch(() => {});
           logger.info(`Texture staged: ${textureName}`);
         })
       );
     }
 
-    // Copy model file to temp directory
+    // Copy model to temp directory
     const tempModelPath = path.join(jobTempDir, path.basename(modelFile.originalname));
     await fs.copyFile(modelFile.path, tempModelPath);
-    await fs.unlink(modelFile.path).catch(() => {});
+
+    // Clean up original uploads
+    await cleanupFiles(uploadedFiles);
+    uploadedFiles.length = 0; // Clear array
 
     const ext = path.extname(modelFile.originalname).toLowerCase();
 
-    // If GLB/GLTF, process with textures
+    // Handle GLB/GLTF files
     if (ext === '.glb' || ext === '.gltf') {
       logger.info('Processing GLB with textures...');
       
       try {
-        // Embed textures into GLB
         await processGLBWithTextures(tempModelPath, texturesDir, outputPath);
         
-        // Also copy textures alongside for external reference (fallback)
+        // Copy textures alongside (fallback)
         const outputDir = path.dirname(outputPath);
         const modelBasename = path.parse(outputFilename).name;
         const outputTexturesDir = path.join(outputDir, `${modelBasename}_textures`);
@@ -123,7 +124,7 @@ router.post('/upload', upload.array('files', 100), async (req, res) => {
           await copyTexturesAlongside(texturesDir, path.dirname(outputTexturesDir), outputFilename);
         }
         
-        // Clean up temp directory
+        // Clean up temp
         await fs.rm(jobTempDir, { recursive: true, force: true }).catch(() => {});
         
         logger.info('GLB processing complete');
@@ -139,7 +140,7 @@ router.post('/upload', upload.array('files', 100), async (req, res) => {
       } catch (error) {
         logger.error('GLB processing failed:', error);
         
-        // Fallback: just copy the GLB
+        // Fallback: copy original
         await fs.copyFile(tempModelPath, outputPath);
         await fs.rm(jobTempDir, { recursive: true, force: true }).catch(() => {});
         
@@ -155,12 +156,19 @@ router.post('/upload', upload.array('files', 100), async (req, res) => {
 
     // For other formats, create conversion job
     logger.info(`Creating conversion job for ${modelFile.originalname}`);
-    const job = createJob(jobId, tempModelPath, outputPath);
-    job.texturesDir = texturesDir;
-    job.tempDir = jobTempDir;
+    
+    const job = jobManager.createJob(jobId, 'conversion', {
+      inputPath: tempModelPath,
+      outputPath: outputPath,
+      texturesDir: texturesDir,
+      tempDir: jobTempDir,
+      originalFilename: modelFile.originalname
+    });
 
+    // Process in background
     processConversionJob(job).catch(err => {
       logger.error(`Background job ${jobId} failed:`, err);
+      jobManager.failJob(jobId, err.message);
     });
 
     return res.json({
@@ -174,11 +182,12 @@ router.post('/upload', upload.array('files', 100), async (req, res) => {
   } catch (error) {
     logger.error('Upload error:', error);
     
-    // Clean up on error
-    if (req.files) {
-      await Promise.all(
-        req.files.map(f => fs.unlink(f.path).catch(() => {}))
-      );
+    // Cleanup on error
+    if (uploadedFiles.length > 0) {
+      await cleanupFiles(uploadedFiles);
+    }
+    if (jobTempDir) {
+      await fs.rm(jobTempDir, { recursive: true, force: true }).catch(() => {});
     }
     
     return res.status(500).json({
@@ -187,5 +196,14 @@ router.post('/upload', upload.array('files', 100), async (req, res) => {
     });
   }
 });
+
+/**
+ * Helper to clean up files
+ */
+async function cleanupFiles(filePaths) {
+  await Promise.all(
+    filePaths.map(fp => fs.unlink(fp).catch(() => {}))
+  );
+}
 
 export default router;

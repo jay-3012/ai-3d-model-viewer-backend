@@ -7,6 +7,7 @@ import fs from 'fs';
 import { config } from './config/config.js';
 import uploadRoutes from './routes/upload.js';
 import modelRoutes from './routes/models.js';
+import tripoRoutes from './routes/tripo.js'; // ← Add this
 import { logger } from './utils/logger.js';
 
 const app = express();
@@ -40,6 +41,7 @@ app.use(morgan(config.env === 'development' ? 'dev' : 'combined'));
 // Routes
 app.use('/api', uploadRoutes);
 app.use('/api', modelRoutes);
+app.use('/api/tripo', tripoRoutes); // ← Add this
 
 // Error handling middleware
 app.use((err, req, res, next) => {
