@@ -26,6 +26,17 @@ router.use('/models', express.static(config.assetsDir, {
   }
 }));
 
+// Serve assets (SVG floor plans, etc.)
+router.use('/assets', express.static('assets', {
+  setHeaders: (res, filePath) => {
+    if (filePath.endsWith('.svg')) {
+      res.setHeader('Content-Type', 'image/svg+xml');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Cache-Control', 'public, max-age=86400'); // 1 day
+    }
+  }
+}));
+
 /**
  * Get job status (unified for all job types)
  */
@@ -75,25 +86,25 @@ router.get('/jobs/:jobId', (req, res) => {
 router.get('/jobs', (req, res) => {
   try {
     const { status, type, limit = 50 } = req.query;
-    
+
     let jobs = jobManager.getAllJobs();
-    
+
     // Filter by status
     if (status) {
       jobs = jobs.filter(j => j.status === status);
     }
-    
+
     // Filter by type
     if (type) {
       jobs = jobs.filter(j => j.type === type);
     }
-    
+
     // Sort by creation time (newest first)
     jobs.sort((a, b) => b.createdAt - a.createdAt);
-    
+
     // Limit results
     jobs = jobs.slice(0, parseInt(limit));
-    
+
     res.json({
       success: true,
       count: jobs.length,
@@ -154,7 +165,7 @@ router.delete('/jobs/:jobId', async (req, res) => {
  */
 router.get('/health', (req, res) => {
   const stats = jobManager.getStats();
-  
+
   res.json({
     success: true,
     status: 'healthy',

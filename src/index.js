@@ -1,3 +1,6 @@
+// Load browser API polyfills for Three.js
+import './utils/polyfills.js';
+
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -7,13 +10,19 @@ import fs from 'fs';
 import { config } from './config/config.js';
 import uploadRoutes from './routes/upload.js';
 import modelRoutes from './routes/models.js';
-import tripoRoutes from './routes/tripo.js'; // ← Add this
+import tripoRoutes from './routes/tripo.js';
+import homeGeneratorRoutes from './routes/homeGenerator.js';
 import { logger } from './utils/logger.js';
 
 const app = express();
 
 // Create necessary directories
-[config.uploadDir, config.assetsDir].forEach(dir => {
+[
+  config.uploadDir,
+  config.assetsDir,
+  'assets/plans',
+  'assets/models'
+].forEach(dir => {
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
     logger.info(`Created directory: ${dir}`);
@@ -41,12 +50,13 @@ app.use(morgan(config.env === 'development' ? 'dev' : 'combined'));
 // Routes
 app.use('/api', uploadRoutes);
 app.use('/api', modelRoutes);
-app.use('/api/tripo', tripoRoutes); // ← Add this
+app.use('/api/tripo', tripoRoutes);
+app.use('/api/generate', homeGeneratorRoutes);
 
 // Error handling middleware
 app.use((err, req, res, next) => {
   logger.error('Error:', err);
-  
+
   res.status(err.status || 500).json({
     success: false,
     error: err.message || 'Internal server error'
